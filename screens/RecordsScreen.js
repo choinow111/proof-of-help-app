@@ -1,6 +1,6 @@
 // screens/RecordsScreen.js
 import React, { useEffect, useState } from 'react';
-import { View, Text, Alert, StyleSheet, ActivityIndicator, Platform } from 'react-native';
+import { View, Text, Alert, StyleSheet, ActivityIndicator } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { supabase } from '../lib/supabase';
 
@@ -8,15 +8,14 @@ import { supabase } from '../lib/supabase';
 let VictoryBar, VictoryChart, VictoryTheme;
 try {
   ({ VictoryBar, VictoryChart, VictoryTheme } = require('victory-native'));
-} catch (_) {
-  // no-op
-}
+} catch (_) {}
 
 export default function RecordsScreen() {
   const navigation = useNavigation();
   const [records, setRecords] = useState([]);
   const [sum, setSum] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [userId, setUserId] = useState(null);
 
   async function load() {
     setLoading(true);
@@ -27,6 +26,7 @@ export default function RecordsScreen() {
         navigation.navigate('Auth');
         return;
       }
+      setUserId(session.user.id);
 
       const { data, error } = await supabase
         .from('records')
@@ -43,14 +43,29 @@ export default function RecordsScreen() {
     }
   }
 
+  useEffect(() => { load(); }, []);
+
+  // 🔴 실시간: 내 user_id에 대한 records INSERT를 감지
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!userId) return;
+    const channel = supabase
+      .channel('records-realtime')
+      .on('postgres_changes', {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'records',
+        filter: `user_id=eq.${userId}`
+      }, (_payload) => {
+        load();
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [userId]);
 
   const chartAvailable = !!VictoryBar;
-
-  // 차트용 간단 데이터: duration 값만 막대 하나로 보여줌
   const chartData = records.slice(0, 5).map((r, idx) => ({ x: idx + 1, y: r.duration || 0 }));
 
   return (

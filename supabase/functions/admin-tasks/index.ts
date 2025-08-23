@@ -1,122 +1,124 @@
 // supabase/functions/admin-tasks/index.ts
-import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
+// GET
+//  - 기본: 공개 목록(is_active=true만, RLS 따라감)
+//  - ?all=true: 사용자 토큰 확인 → admins에 있으면 service role로 전체 반환
+// POST/PATCH/DELETE
+//  - 사용자 토큰 + service role 사용(보안)
+
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-type TaskInput = {
-  title: string;
-  duration: number;
-  interest: string;
-  is_active?: boolean;
-};
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "authorization, x-client-info, apikey, content-type",
+  "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
+} as const;
 
-function json(body: unknown, init: ResponseInit = {}) {
-  return new Response(JSON.stringify(body), {
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "authorization, content-type",
-      "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-    },
-    ...init,
+function json(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { ...CORS, "content-type": "application/json" },
   });
 }
 
-function bad(msg: string, status = 400) {
-  return json({ error: msg }, { status });
-}
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
 
-function validateTaskInput(input: any): { ok: boolean; data?: TaskInput; msg?: string } {
-  if (!input || typeof input !== "object") return { ok: false, msg: "invalid body" };
-  const { title, duration, interest, is_active } = input;
-  if (typeof title !== "string" || !title.trim()) return { ok: false, msg: "title required" };
-  if (typeof duration !== "number" || duration <= 0) return { ok: false, msg: "duration must be > 0" };
-  if (typeof interest !== "string" || !interest.trim()) return { ok: false, msg: "interest required" };
-  if (typeof is_active !== "undefined" && typeof is_active !== "boolean") return { ok: false, msg: "is_active must be boolean" };
-  return { ok: true, data: { title: title.trim(), duration, interest: interest.trim(), is_active } };
-}
-
-serve(async (req) => {
-  if (req.method === "OPTIONS") return json({ ok: true });
-
-  const url = new URL(req.url);
-  const idStr = url.pathname.split("/").filter(Boolean).at(-1);
-  const maybeId = Number(idStr);
-  const pathHasId = Number.isFinite(maybeId);
-
-  // 기존:
-// const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-// const ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
-// const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-// 변경: SB_* 우선, 없으면 기존 키도 시도(양쪽 호환)
-// SB_* 우선, 없으면 기존 이름도 시도 (배포/로컬 양쪽 호환)
-const SUPABASE_URL =
-  Deno.env.get("SB_URL") ?? Deno.env.get("SUPABASE_URL")!;
-const ANON_KEY =
-  Deno.env.get("SB_ANON_KEY") ?? Deno.env.get("SUPABASE_ANON_KEY")!;
-const SERVICE_ROLE_KEY =
-  Deno.env.get("SB_SERVICE_ROLE_KEY") ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
-  // 사용자 토큰 전달된 anon 클라이언트 (관리자 검증용)
-  const anon = createClient(SUPABASE_URL, ANON_KEY, {
-    global: { headers: { Authorization: req.headers.get("Authorization") ?? "" } },
-  });
-
-  // 관리자 확인
-  const { data: userRes, error: userErr } = await anon.auth.getUser();
-  if (userErr || !userRes.user) return bad("unauthorized", 401);
-
-  const me = userRes.user;
-  const { data: rows, error: admErr } = await anon
-    .from("admins")
-    .select("user_id")
-    .eq("user_id", me.id)
-    .limit(1);
-  if (admErr) return bad(admErr.message, 500);
-  if (!rows || rows.length === 0) return bad("admin only", 403);
-
-  // 쓰기 작업은 service_role 키로만
-  if (!SERVICE_ROLE_KEY) return bad("missing service role key", 500);
-  const svc = createClient(SUPABASE_URL, SERVICE_ROLE_KEY);
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+  const anonKey     = Deno.env.get("SUPABASE_ANON_KEY")!;
+  const svcKey      = Deno.env.get("SERVICE_ROLE_KEY") ?? "";
 
   try {
+    const { pathname, searchParams } = new URL(req.url);
+    if (pathname.endsWith("/health")) return json({ ok: true, t: Date.now() }, 200);
+
+    // ── GET ────────────────────────────────────────────────────────────────
     if (req.method === "GET") {
-      const q = url.searchParams.get("q")?.trim();
-      let query = svc.from("tasks").select("*").order("id", { ascending: true });
-      if (q) query = query.ilike("title", `%${q}%`);
-      const { data, error } = await query;
-      if (error) return bad(error.message, 500);
-      return json({ data });
+      const q = searchParams.get("q")?.trim();
+      const includeInactive = searchParams.get("all") === "true";
+
+      if (!includeInactive) {
+        // 공개 목록: anon 컨텍스트 (RLS로 is_active=true만)
+        const pub = createClient(supabaseUrl, anonKey);
+        let query = pub.from("tasks").select("*").eq("is_active", true);
+        if (q) query = query.ilike("title", `%${q}%`);
+        const { data, error } = await query.order("id", { ascending: false });
+        if (error) throw error;
+        return json(data ?? [], 200);
+      }
+
+      // includeInactive=true → 관리자 전용
+      if (!svcKey) return json({ error: "SERVICE_ROLE_KEY missing" }, 500);
+
+      // 1) 사용자 토큰 요구
+      const auth = req.headers.get("authorization") ?? "";
+      const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+      if (!token) return json({ error: "missing token" }, 401);
+
+      // 2) 사용자 컨텍스트(asUser)로 토큰 검증 + uid 추출
+      const asUser = createClient(supabaseUrl, anonKey, {
+        global: { headers: { Authorization: `Bearer ${token}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: ures, error: uerr } = await asUser.auth.getUser();
+      if (uerr || !ures?.user) return json({ error: "invalid token" }, 401);
+      const userId = ures.user.id;
+
+      // 3) ✅ 관리자 확인을 "asUser" 컨텍스트로 실행 (RLS 충족: authenticated + auth.uid() = user_id)
+      const { data: adminRow, error: adminErr } = await asUser
+        .from("admins")
+        .select("user_id")
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (adminErr) return json({ error: adminErr.message }, 500);
+      if (!adminRow) return json({ error: "forbidden (not an admin)" }, 403);
+
+      // 4) service role로 전체 조회 (RLS 우회)
+      const admin = createClient(supabaseUrl, svcKey);
+      let full = admin.from("tasks").select("*");
+      if (q) full = full.ilike("title", `%${q}%`);
+      const { data, error } = await full.order("id", { ascending: false });
+      if (error) throw error;
+      return json(data ?? [], 200);
     }
+    // ──────────────────────────────────────────────────────────────────────
+
+    // ── 쓰기(POST/PATCH/DELETE): 토큰 + service role 필요 ────────────────
+    if (!svcKey) return json({ error: "SERVICE_ROLE_KEY missing" }, 500);
+    const admin = createClient(supabaseUrl, svcKey);
+
+    const auth = req.headers.get("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    if (!token) return json({ error: "missing token" }, 401);
 
     if (req.method === "POST") {
-      const body = await req.json().catch(() => ({}));
-      const v = validateTaskInput(body);
-      if (!v.ok) return bad(v.msg!);
-      const { data, error } = await svc.from("tasks").insert(v.data!).select("*").single();
-      if (error) return bad(error.message, 500);
-      return json({ data }, { status: 201 });
+      const body = await req.json();
+      const { title, duration, interest, is_active = true } = body ?? {};
+      if (!title || !duration || !interest) return json({ error: "missing required fields" }, 400);
+      const { error } = await admin.from("tasks").insert({ title, duration, interest, is_active });
+      if (error) throw error;
+      return json({ ok: true }, 200);
     }
 
-    if (req.method === "PUT") {
-      if (!pathHasId) return bad("id required in path: /admin-tasks/<id>");
-      const body = await req.json().catch(() => ({}));
-      const v = validateTaskInput(body);
-      if (!v.ok) return bad(v.msg!);
-      const { data, error } = await svc.from("tasks").update(v.data!).eq("id", maybeId).select("*").single();
-      if (error) return bad(error.message, 500);
-      return json({ data });
+    if (req.method === "PATCH") {
+      const body = await req.json();
+      const { id, ...rest } = body ?? {};
+      if (!id) return json({ error: "id required" }, 400);
+      const { error } = await admin.from("tasks").update(rest).eq("id", id);
+      if (error) throw error;
+      return json({ ok: true }, 200);
     }
 
     if (req.method === "DELETE") {
-      if (!pathHasId) return bad("id required in path: /admin-tasks/<id>");
-      const { error } = await svc.from("tasks").delete().eq("id", maybeId);
-      if (error) return bad(error.message, 500);
-      return json({ ok: true });
+      const body = await req.json().catch(() => ({}));
+      const id = body?.id ?? new URL(req.url).searchParams.get("id");
+      if (!id) return json({ error: "id required" }, 400);
+      const { error } = await admin.from("tasks").delete().eq("id", id);
+      if (error) throw error;
+      return json({ ok: true }, 200);
     }
 
-    return bad("method not allowed", 405);
+    return json({ error: "method not allowed" }, 405);
   } catch (e) {
-    return bad((e as Error).message ?? "unknown error", 500);
+    return json({ error: e?.message ?? String(e) }, 500);
   }
 });

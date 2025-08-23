@@ -1,61 +1,83 @@
 // screens/AdminScreen.js
 import React, { useEffect, useMemo, useState } from 'react';
-import { View, Text, TextInput, Button, Alert, FlatList, Switch, StyleSheet } from 'react-native';
+import { View, Text, TextInput, Button, Alert, FlatList, Switch, StyleSheet, Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
 import {
   adminListTasks,
   adminCreateTask,
   adminUpdateTask,
-  adminDeleteTask
+  adminDeleteTask,
 } from '../lib/callAdmin';
 
+// 웹은 window.confirm/alert 사용(접근성 경고 회피)
+async function confirmAsync(title, message, okText = '확인', cancelText = '취소') {
+  if (Platform.OS === 'web') {
+    return window.confirm(`${title}\n\n${message}`);
+  }
+  return new Promise((resolve) => {
+    Alert.alert(title, message, [
+      { text: cancelText, style: 'cancel', onPress: () => resolve(false) },
+      { text: okText, onPress: () => resolve(true) },
+    ]);
+  });
+}
+function showError(title, err) {
+  const msg = err?.message ?? String(err);
+  if (Platform.OS === 'web') window.alert(`${title}\n\n${msg}`);
+  else Alert.alert(title, msg);
+}
+
 export default function AdminScreen() {
-  const [me, setMe] = useState(null);          // { id, email }
-  const [debug, setDebug] = useState(null);    // URL/Functions base 등 확인용
+  const [me, setMe] = useState(null);
+  const [debug, setDebug] = useState(null);
   const [loading, setLoading] = useState(false);
 
-  // 목록/검색 상태
   const [rows, setRows] = useState([]);
   const [q, setQ] = useState('');
+  const [showAll, setShowAll] = useState(false); // 🔹 비활성 포함 보기 토글
 
-  // 에디트 폼 상태 (신규/수정 공용)
   const blank = useMemo(() => ({ id: null, title: '', duration: 5, interest: '', is_active: true }), []);
   const [form, setForm] = useState(blank);
 
-  // 1) 현재 로그인 사용자/환경 디버그
   useEffect(() => {
+    let unsub = null;
     (async () => {
-      const { data: { user } } = await supabase.auth.getUser();
+      const { data: { user, session } } = await supabase.auth.getSession();
       setMe(user ? { id: user.id, email: user.email } : null);
-
       setDebug({
         supabaseUrl: process.env.EXPO_PUBLIC_SUPABASE_URL,
         functionsBase: process.env.EXPO_PUBLIC_FUNCTIONS_BASE || '(infer from URL)',
       });
+      const { data: listener } = supabase.auth.onAuthStateChange((_e, sess) => {
+        setMe(sess?.user ? { id: sess.user.id, email: sess.user.email } : null);
+      });
+      unsub = () => listener.subscription.unsubscribe();
     })();
+    return () => unsub && unsub();
   }, []);
 
-  // 2) 목록 로드
   async function load() {
     try {
       setLoading(true);
-      const data = await adminListTasks(q?.trim() || undefined);
-      setRows(data || []);
+      const list = await adminListTasks(q?.trim() || undefined, showAll);
+      const arr = Array.isArray(list) ? list : (Array.isArray(list?.data) ? list.data : []);
+      setRows(arr);
     } catch (e) {
-      Alert.alert('조회 실패', e.message ?? String(e));
+      console.warn('[LIST ERROR]', e?.message ?? e);
+      showError('조회 실패', e);
+      setRows([]);
     } finally {
       setLoading(false);
     }
   }
-  useEffect(() => { load(); }, []); // 최초 1회
+  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [showAll]); // 🔹 토글 바뀌면 재조회
 
-  // 3) 저장(신규/수정)
   async function save() {
     try {
-      if (!form.title.trim()) return Alert.alert('유효성', '제목을 입력하세요.');
-      if (!form.interest.trim()) return Alert.alert('유효성', '관심 분야를 입력하세요.');
-      if (!(Number(form.duration) > 0)) return Alert.alert('유효성', 'duration은 1 이상이어야 합니다.');
-
+      if (!form.title.trim()) return showError('유효성', new Error('제목을 입력하세요.'));
+      if (!form.interest.trim()) return showError('유효성', new Error('관심 분야를 입력하세요.'));
+      if (!(Number(form.duration) > 0)) return showError('유효성', new Error('시간(분)은 1 이상이어야 합니다.'));
       setLoading(true);
       const payload = {
         title: form.title.trim(),
@@ -63,51 +85,52 @@ export default function AdminScreen() {
         interest: form.interest.trim(),
         is_active: !!form.is_active,
       };
-
       if (form.id == null) {
         await adminCreateTask(payload);
-        Alert.alert('등록 완료', '활동이 추가되었습니다.');
+        if (Platform.OS === 'web') window.alert('등록 완료: 활동이 추가되었습니다.');
+        else Alert.alert('등록 완료', '활동이 추가되었습니다.');
       } else {
         await adminUpdateTask(form.id, payload);
-        Alert.alert('수정 완료', '활동이 수정되었습니다.');
+        if (Platform.OS === 'web') window.alert('수정 완료: 활동이 수정되었습니다.');
+        else Alert.alert('수정 완료', '활동이 수정되었습니다.');
       }
       setForm(blank);
       await load();
     } catch (e) {
-      Alert.alert('저장 실패', e.message ?? String(e));
+      showError('저장 실패', e);
     } finally {
       setLoading(false);
     }
   }
 
-  // 4) 삭제
-  async function remove(row) {
-    Alert.alert('삭제 확인', `"${row.title}" 활동을 삭제할까요?`, [
-  async function remove(row) {
-    Alert.alert('비활성화', `"${row.title}" 활동을 비활성화할까요? (매칭에서 숨김)`, [
-       { text: '취소', style: 'cancel' },
-      {text: '확인', onPress: async () => {
-           try {
-             setLoading(true);
-            await adminDeleteTask(row.id);
-            await adminUpdateTask(row.id, {
-              title: row.title,
-              duration: row.duration,
-              interest: row.interest,
-              is_active: false,       // 👈 핵심: 비활성화
-            });
-             await load();
-           } catch (e) {
-            Alert.alert('삭제 실패', e.message ?? String(e));
-            Alert.alert('변경 실패', e.message ?? String(e));
-           } finally {
-             setLoading(false);
-           }
-         }
-       }
-     ]);
+  async function deactivate(row) {
+    const ok = await confirmAsync('비활성화', `"${row.title}" 활동을 비활성화할까요?`);
+    if (!ok) return;
+    try {
+      setLoading(true);
+      await adminUpdateTask(row.id, { is_active: false });
+      await load();
+    } catch (e) {
+      showError('변경 실패', e);
+    } finally {
+      setLoading(false);
+    }
+  }
 
-  // 5) 수정 모드 진입
+  async function removeHard(row) {
+    const ok = await confirmAsync('삭제', `"${row.title}" 활동을 삭제할까요? (되돌릴 수 없음)`);
+    if (!ok) return;
+    try {
+      setLoading(true);
+      await adminDeleteTask(row.id);
+      await load();
+    } catch (e) {
+      showError('삭제 실패', e);
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function edit(row) {
     setForm({
       id: row.id,
@@ -116,34 +139,39 @@ export default function AdminScreen() {
       interest: row.interest ?? '',
       is_active: !!row.is_active,
     });
-    // 스크롤 상단에서 폼 보이게 하는 등의 UX는 필요 시 추가
   }
 
   return (
     <View style={styles.wrap}>
       <Text style={styles.h1}>관리자 활동 관리</Text>
 
-      {/* 로그인 사용자 & 환경 디버그 */}
       <View style={styles.card}>
         <Text>로그인: {me?.email ?? '로그인 필요'}</Text>
         <Text selectable>ID: {me?.id ?? '-'}</Text>
         <Text selectable style={{ color: '#666', marginTop: 4 }}>
           functions: {debug?.functionsBase ?? ''}
         </Text>
+
+        {/* 🔹 비활성 포함 보기 토글 */}
+        <View style={[styles.row, { alignItems: 'center', marginTop: 8 }]}>
+          <Text style={{ marginRight: 8 }}>비활성 포함 보기</Text>
+          <Switch value={showAll} onValueChange={setShowAll} />
+          <View style={{ flex: 1 }} />
+          <Button title={loading ? '조회 중...' : '새로고침'} onPress={load} />
+        </View>
       </View>
 
-      {/* 검색/새로고침 */}
-      <View style={[styles.row, { gap: 8 }]}>
+      <View style={[styles.row, { marginBottom: 8 }]}>
         <TextInput
-          style={[styles.input, { flex: 1 }]}
+          style={[styles.input, { flex: 1, marginRight: 8 }]}
           placeholder="제목 검색"
           value={q}
           onChangeText={setQ}
+          onSubmitEditing={load}
         />
         <Button title={loading ? '조회...' : '검색'} onPress={load} />
       </View>
 
-      {/* 등록/수정 폼 */}
       <View style={styles.card}>
         <Text style={styles.h2}>{form.id == null ? '새 활동 등록' : `활동 수정 (#${form.id})`}</Text>
         <View style={styles.row}>
@@ -190,22 +218,26 @@ export default function AdminScreen() {
         </View>
       </View>
 
-      {/* 목록 */}
-      <Text style={[styles.h2, { marginTop: 8 }]}>활동 목록</Text>
+      <Text style={[styles.h2, { marginTop: 8 }]}>활동 목록{showAll ? ' (전체)' : ' (활성만)'}</Text>
       <FlatList
         style={{ marginTop: 6 }}
         data={rows}
-        keyExtractor={(it) => String(it.id)}
+        keyExtractor={(it, idx) => String(it?.id ?? idx)}
         renderItem={({ item }) => (
           <View style={styles.listItem}>
             <View style={{ flex: 1 }}>
-              <Text style={{ fontWeight: '600' }}>{item.title}</Text>
-              <Text style={{ color: '#666' }}>{item.duration}분 · {item.interest}</Text>
-              <Text style={{ color: '#999', marginTop: 4 }}>ID: {item.id} · {item.is_active ? '활성' : '비활성'}</Text>
+              <Text style={{ fontWeight: '600' }}>{item?.title ?? '(제목 없음)'}</Text>
+              <Text style={{ color: '#666' }}>{item?.duration}분 · {item?.interest}</Text>
+              <Text style={{ color: '#999', marginTop: 4 }}>
+                ID: {item?.id} · {item?.is_active ? '활성' : '비활성'}
+              </Text>
             </View>
-            <View style={{ flexDirection: 'row', gap: 8 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
               <Button title="수정" onPress={() => edit(item)} />
-              <Button title="삭제" color="#c00" onPress={() => remove(item)} />
+              <View style={{ width: 8 }} />
+              <Button title="비활성화" color="#c00" onPress={() => deactivate(item)} />
+              <View style={{ width: 8 }} />
+              <Button title="삭제" color="#900" onPress={() => removeHard(item)} />
             </View>
           </View>
         )}
@@ -213,31 +245,22 @@ export default function AdminScreen() {
       />
     </View>
   );
+}
 
-
-        // screens/AdminScreen.js 하단부의 StyleSheet 부분 전체 교체
 const styles = StyleSheet.create({
   wrap: { flex: 1, padding: 16 },
   h1: { fontSize: 20, fontWeight: '700', marginBottom: 8 },
   h2: { fontSize: 16, fontWeight: '600', marginBottom: 6 },
   row: { flexDirection: 'row' },
   input: {
-    borderWidth: 1,
-    borderColor: '#ccc',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    backgroundColor: 'white',
+    borderWidth: 1, borderColor: '#ccc', borderRadius: 8,
+    paddingHorizontal: 10, paddingVertical: 8, backgroundColor: 'white',
   },
   label: { width: 80, paddingTop: 10, color: '#333' },
   flex1: { flex: 1 },
   card: { backgroundColor: '#f5f5f7', padding: 12, borderRadius: 10, marginVertical: 8 },
   listItem: {
-    backgroundColor: '#f7f7f7',
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 8,
-    flexDirection: 'row',
-    alignItems: 'center'
-  } // ← 마지막 항목이면 쉼표 없어도 됨 (다음 속성 있으면 쉼표 필수)
-}); // ← StyleSheet.create 닫힘. 이 아래에 불필요한 “});” 가 또 있으면 삭제!
+    backgroundColor: '#f7f7f7', borderRadius: 10, padding: 12,
+    marginBottom: 8, flexDirection: 'row', alignItems: 'center'
+  }
+});

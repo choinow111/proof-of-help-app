@@ -1,5 +1,5 @@
 // screens/MatchingScreen.js
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, Button, TextInput, FlatList, TouchableOpacity, StyleSheet, Alert } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { supabase } from '../lib/supabase';
@@ -14,7 +14,7 @@ export default function MatchingScreen() {
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(false);
 
-  async function fetchTasksFromDB() {
+  const fetchTasksFromDB = useCallback(async () => {
     setLoading(true);
     try {
       let query = supabase.from('tasks').select('*').eq('is_active', true);
@@ -28,12 +28,26 @@ export default function MatchingScreen() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [maxMinutes, interest]);
 
   useEffect(() => {
     fetchTasksFromDB();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // 최초 1회
+  }, [fetchTasksFromDB]);
+
+  // 🔴 실시간: tasks 테이블 변경을 감지해 목록 새로고침
+  useEffect(() => {
+    const channel = supabase
+      .channel('tasks-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks' }, (_payload) => {
+        // 현재 필터 기준으로 다시 조회
+        fetchTasksFromDB();
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [fetchTasksFromDB]);
 
   const onApplyFilter = () => fetchTasksFromDB();
 

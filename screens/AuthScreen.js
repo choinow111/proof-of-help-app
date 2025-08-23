@@ -8,7 +8,6 @@ export default function AuthScreen() {
   const [sending, setSending] = useState(false);
   const [sessionInfo, setSessionInfo] = useState(null);
 
-  // 1) 앱 로드/리다이렉트 후 세션 확인
   async function refreshSession() {
     const { data: { session }, error } = await supabase.auth.getSession();
     if (error) console.warn(error);
@@ -17,14 +16,12 @@ export default function AuthScreen() {
 
   useEffect(() => {
     refreshSession();
-    // 2) 로그인/로그아웃 상태 변화를 구독
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
       setSessionInfo(session ?? null);
     });
     return () => sub.subscription.unsubscribe();
   }, []);
 
-  // 3) 매직 링크 보내기
   async function sendMagicLink() {
     if (!email?.includes('@')) {
       Alert.alert('이메일 확인', '올바른 이메일을 입력하세요.');
@@ -32,7 +29,7 @@ export default function AuthScreen() {
     }
     try {
       setSending(true);
-      const redirectTo = process.env.EXPO_PUBLIC_REDIRECT_URL || window.location.origin;
+      const redirectTo = process.env.EXPO_PUBLIC_REDIRECT_URL || (typeof window !== 'undefined' ? window.location.origin : undefined);
       const { error } = await supabase.auth.signInWithOtp({
         email,
         options: { emailRedirectTo: redirectTo },
@@ -66,7 +63,7 @@ export default function AuthScreen() {
           />
           <Button title={sending ? '전송 중...' : '로그인 링크 보내기'} onPress={sendMagicLink} />
           <Text style={styles.help}>
-            링크는 {process.env.EXPO_PUBLIC_REDIRECT_URL || window.location.origin} 으로 돌아옵니다.
+            링크는 {(process.env.EXPO_PUBLIC_REDIRECT_URL) || '설정된 리다이렉트 URL'} 으로 돌아옵니다.
           </Text>
         </>
       ) : (
@@ -80,9 +77,9 @@ export default function AuthScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex:1, padding:16, gap:12, justifyContent:'center' },
-  title: { fontSize:20, fontWeight:'600', marginBottom:8 },
-  input: { borderWidth:1, borderColor:'#ccc', borderRadius:8, padding:12 },
+  container: { flex:1, padding:16, justifyContent:'center' }, // gap 제거
+  title: { fontSize:20, fontWeight:'600', marginBottom:12 },
+  input: { borderWidth:1, borderColor:'#ccc', borderRadius:8, padding:12, marginBottom:12 },
   help: { color:'#666', marginTop:8 },
   ok: { color:'green', marginVertical:8 }
 });
